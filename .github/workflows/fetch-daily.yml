@@ -1,11 +1,185 @@
 name: Fetch A-share spot daily
 
 on:
-  workflow_dispatch: {}   # 暂时只保留手动触发，用于测试
+  schedule:
+    # 北京时间工作日 17:10 (UTC 09:10)
+    - cron: "10 9 * * 1-5"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
 
 jobs:
   fetch:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Test step
-        run: echo "Workflow is working!"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir pandas requests
+
+      - name: Fetch and save CSV
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import os
+          import re
+          import sys
+          import time
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+          import pandas as pd
+          import requests
+
+          OUT_DIR = Path("za/daily_incr")
+          OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+          bj_now = datetime.now(timezone.utc) + timedelta(hours=8)
+          date_str = bj_now.strftime("%Y%m%d")
+
+          def parse_jsonish(text):
+              try:
+                  return json.loads(text)
+              except Exception:
+                  fixed = re.sub(r'([{,])\s*([a-zA-Z0-9_]+)\s*:', r'\1"\2":', text)
+                  return json.loads(fixed)
+
+          def fetch_sina():
+              s = requests.Session()
+              h = {
+                  "User-Agent": "Mozilla/5.0",
+                  "Referer": "https://finance.sina.com.cn/",
+              }
+              count_url = (
+                  "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                  "Market_Center.getHQNodeStockCount?node=hs_a"
+              )
+              r = s.get(count_url, headers=h, timeout=30)
+              r.raise_for_status()
+              total = int(r.text.strip().strip('"'))
+              pages = math.ceil(total / 80)
+              print(f"[sina] total={total}, pages={pages}")
+
+              rows = []
+              data_url = (
+                  "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                  "Market_Center.getHQNodeData"
+              )
+              for page in range(1, pages + 1):
+                  params = {
+                      "page": page,
+                      "num": 80,
+                      "sort": "symbol",
+                      "asc": 1,
+                      "node": "hs_a",
+                      "symbol": "",
+                      "_s_r_a": "page",
+                  }
+                  for attempt in range(3):
+                      try:
+                          resp = s.get(data_url, params=params, headers=h, timeout=30)
+                          resp.raise_for_status()
+                          resp.encoding = "gbk"
+                          chunk = parse_jsonish(resp.text)
+                          if chunk:
+                              rows.extend(chunk)
+                          break
+                      except Exception as e:
+                          print(f"[sina] page {page} attempt {attempt+1} failed: {e}")
+                          time.sleep(2)
+                  time.sleep(0.05)
+
+              return pd.DataFrame(rows)
+
+          def fetch_eastmoney():
+              s = requests.Session()
+              h = {"User-Agent": "Mozilla/5.0"}
+              url = "https://push2.eastmoney.com/api/qt/clist/get"
+              fields = "f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f15,f16,f17,f18,f20,f21"
+              base_params = {
+                  "po": 1,
+                  "np": 1,
+                  "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+                  "fltt": 2,
+                  "invt": 2,
+                  "fid": "f3",
+                  "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+                  "fields": fields,
+                  "pz": 100,
+              }
+
+              r = s.get(url, params={**base_params, "pn": 1}, headers=h, timeout=30)
+              r.raise_for_status()
+              js = r.json()
+              total = js["data"]["total"]
+              pages = math.ceil(total / 100)
+              print(f"[eastmoney] total={total}, pages={pages}")
+
+              rows = []
+              for page in range(1, pages + 1):
+                  params = {**base_params, "pn": page}
+                  for attempt in range(3):
+                      try:
+                          resp = s.get(url, params=params, headers=h, timeout=30)
+                          resp.raise_for_status()
+                          diff = resp.json().get("data", {}).get("diff") or []
+                          rows.extend(diff)
+                          break
+                      except Exception as e:
+                          print(f"[eastmoney] page {page} attempt {attempt+1} failed: {e}")
+                          time.sleep(2)
+                  time.sleep(0.05)
+
+              return pd.DataFrame(rows)
+
+          try:
+              df = fetch_sina()
+          except Exception as e:
+              print(f"[warn] sina failed: {e}")
+              df = pd.DataFrame()
+
+          if df.empty or len(df) < 1000:
+              print(f"[warn] sina returned {len(df)} rows, fallback to eastmoney")
+              try:
+                  df = fetch_eastmoney()
+              except Exception as e:
+                  print(f"[warn] eastmoney failed: {e}")
+
+          if df.empty:
+              sys.exit("ERROR: no data fetched")
+
+          path = OUT_DIR / f"{date_str}.csv"
+          tmp = path.with_suffix(".csv.tmp")
+          df.to_csv(tmp, index=False, encoding="utf-8-sig", lineterminator="\n")
+          os.replace(tmp, path)
+
+          print(
+              f"SAVED: {path} rows={len(df)} cols={len(df.columns)} "
+              f"size={path.stat().st_size} bytes"
+          )
+          PY
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add za/daily_incr
+          if git diff --cached --quiet; then
+            echo "ERROR: no changes generated"
+            exit 1
+          fi
+          git commit -m "daily spot snapshot $(date -u +%Y%m%d) [skip ci]"
+          git push
